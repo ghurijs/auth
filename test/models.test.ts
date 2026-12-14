@@ -1,3 +1,4 @@
+import { inspect } from 'node:util'
 import { apps, loadUser, runChecks } from '@ghuri/core'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import {
@@ -93,6 +94,34 @@ describe.each(['sqlite', 'pglite'] as const)('models, permissions and backends (
     await expect(User.objects.createUser('', null, 'pw')).rejects.toThrow(/must be set/)
     expect((await User.objects.getByNaturalKey('ann')).pk).toBe(u.pk)
     expect(User.normalizeUsername('ｕｓｅｒ')).toBe('user')
+  })
+
+  it('the password hash is not in logs or JSON', async () => {
+    const u = await User.objects.createUser('ann', 'ann@example.com', 'pw')
+    for (const user of [u, await User.objects.get({ pk: u.pk })]) {
+      expect(user.password).toMatch(/^pbkdf2_sha256\$/)
+      const printed = inspect(user, { depth: 10 })
+      expect(printed).toMatch(/^User \{/)
+      expect(printed).toContain("username: 'ann'")
+      expect(printed).toContain("password: '<hidden>'")
+      const error = Object.assign(new Error('boom'), { context: { users: [user] } })
+      for (const text of [
+        printed,
+        inspect(error, { depth: 10 }),
+        inspect([user]),
+        JSON.stringify({ user }),
+      ]) {
+        expect(text).not.toContain('pbkdf2')
+      }
+      expect(user.toJSON()).toMatchObject({ id: u.pk, username: 'ann', email: 'ann@example.com' })
+      expect('password' in user.toJSON()).toBe(false)
+    }
+    // Still a normal instance afterwards.
+    await u.save()
+    expect(await u.checkPassword('pw')).toBe(true)
+    u.password = 'changed-in-code'
+    await u.setPassword('raw-secret')
+    expect(inspect(u, { depth: 10, showHidden: true })).not.toMatch(/pbkdf2|raw-secret/)
   })
 
   it('upgrades outdated password hashes on checkPassword', async () => {
