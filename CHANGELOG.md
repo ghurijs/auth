@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.6
 
 - **Security:** `obtainAuthToken` and the JWT views (`TokenObtainPairView`, `TokenRefreshView`, `TokenVerifyView`,
   `TokenBlacklistView`) follow `REST_FRAMEWORK.DEFAULT_THROTTLE_CLASSES`; they were never throttled, so passwords could be
