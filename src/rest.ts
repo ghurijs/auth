@@ -2,6 +2,7 @@
 // REST contract: `new Cls()` then `authenticate(c): Promise<[RequestUser, unknown] | null>` and
 // `authenticateHeader?(c): string | undefined`.
 import {
+  anonymousUser,
   enforceCsrf,
   getUser,
   json,
@@ -13,7 +14,7 @@ import {
 } from '@ghuri/core'
 import type { Context } from 'hono'
 import { authenticate, getUserFromSession } from './auth'
-import { AuthenticationFailed, InvalidToken, TokenError } from './errors'
+import { AuthenticationFailed, InvalidToken, Throttled, TokenError } from './errors'
 import {
   AccessToken,
   type JWTToken,
@@ -262,9 +263,56 @@ export class JWTAuthentication implements BaseAuthentication {
 
 // ---- token views -----------------------------------------------------------------------------------
 
-/** Base for the token endpoints: CSRF exempt (credentials travel in the body), JSON in/out. */
+/** What `@ghuri/rest`'s throttles provide (structural: this module does not import `@ghuri/rest`). */
+export interface TokenThrottle {
+  allowRequest(request: any, view: any): boolean | Promise<boolean>
+  wait?(): number | null
+}
+
+/**
+ * Base for the token endpoints: CSRF exempt (credentials travel in the body), JSON in/out. Requests are throttled
+ * like an `APIView`'s, so passwords cannot be guessed without a limit.
+ */
 abstract class TokenEndpoint extends View {
   static override csrfExempt = true
+
+  /** Throttle classes (default `REST_FRAMEWORK.DEFAULT_THROTTLE_CLASSES`); `[]` turns throttling off. */
+  declare throttleClasses?: Array<new () => TokenThrottle>
+  /** Scope for `ScopedRateThrottle` (a key of `REST_FRAMEWORK.DEFAULT_THROTTLE_RATES`, e.g. `'login'`). */
+  declare throttleScope?: string
+
+  override async dispatch(c: Context): Promise<Response> {
+    await this.checkThrottles(c)
+    return super.dispatch(c)
+  }
+
+  /** Ask every throttle (DRF's `check_throttles`); the client counts as anonymous, as it has not logged in yet. */
+  protected async checkThrottles(c: Context): Promise<void> {
+    const rest = tryGetContext()?.settings.REST_FRAMEWORK as
+      | { DEFAULT_THROTTLE_CLASSES?: Array<new () => TokenThrottle> }
+      | undefined
+    const classes = this.throttleClasses ?? rest?.DEFAULT_THROTTLE_CLASSES ?? []
+    if (!classes.length) return
+    const request = {
+      c,
+      raw: c.req.raw,
+      method: c.req.method.toUpperCase(),
+      url: c.req.url,
+      path: c.req.path,
+      headers: c.req.raw.headers,
+      header: (name: string) => c.req.header(name),
+      user: anonymousUser,
+      auth: null,
+    }
+    const waits: Array<number | null> = []
+    for (const Throttle of classes) {
+      const throttle = new Throttle()
+      if (!(await throttle.allowRequest(request, this))) waits.push(throttle.wait?.() ?? null)
+    }
+    if (!waits.length) return
+    const known = waits.filter((w): w is number => w !== null)
+    throw new Throttled(known.length ? Math.max(...known) : null)
+  }
 
   protected async requireFields(c: Context, ...names: string[]): Promise<Record<string, string>> {
     const data = await readData(c)
@@ -280,7 +328,10 @@ abstract class TokenEndpoint extends View {
   }
 }
 
-/** DRF's `obtain_auth_token`: `POST {username, password}` → `{ token }`. */
+/**
+ * DRF's `obtain_auth_token`: `POST {username, password}` → `{ token }`. Unlike DRF's (`throttle_classes = ()`), it uses
+ * the default throttles; `ObtainAuthTokenView.asView({ throttleClasses: [] })` turns them off.
+ */
 export class ObtainAuthTokenView extends TokenEndpoint {
   async post(c: Context): Promise<Response> {
     const User = getUserModel()
@@ -415,7 +466,7 @@ export class TokenBlacklistView extends TokenEndpoint {
   }
 }
 
-export { AuthenticationFailed, InvalidToken, NotAuthenticated, TokenError } from './errors'
+export { AuthenticationFailed, InvalidToken, NotAuthenticated, Throttled, TokenError } from './errors'
 export {
   AccessToken,
   JWTToken,

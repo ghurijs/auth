@@ -5,10 +5,12 @@ import { Miniflare } from 'miniflare'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 const WORKER = `
+import { inspect } from 'node:util'
 import { runWithContext, createContext } from '@ghuri/core'
 import { checkPassword, makePassword, PBKDF2PasswordHasher, ScryptPasswordHasher } from './src/hashers'
 import { dumps, loads, Signer } from './src/signing'
 import { AccessToken } from './src/jwt'
+import { User } from './src/models/auth'
 
 const DJANGO_1M = 'pbkdf2_sha256$1000000$seasalt$r1uLUxoxpP2Ued/qxvmje7UH9PUJBkRrvf9gGPL7Cps='
 const settings = { SECRET_KEY: 'workers-secret', INSTALLED_APPS: [], ROOT_URLCONF: [] }
@@ -27,7 +29,10 @@ export default {
       const token = new AccessToken()
       token.set('user_id', 1)
       const encoded = await token.encode()
+      const user = new User({ username: 'ann', password: fresh })
+      console.log('logged user', user, new Error('with user', { cause: { user } }))
       return Response.json({
+        printedUser: inspect(user, { depth: 10 }),
         userAgent: navigator.userAgent,
         webcryptoLimit,
         django1m: await checkPassword('lètmein', DJANGO_1M),
@@ -80,6 +85,12 @@ describe('inside workerd (Cloudflare Workers runtime)', () => {
     expect(result.userAgent).toBe('Cloudflare-Workers')
     // Production Workers have refused > 100,000 PBKDF2 iterations; local workerd builds may not.
     expect(typeof result.webcryptoLimit).toBe('string')
+  })
+
+  it('keeps the password hash out of printed users', () => {
+    expect(result.printedUser).toContain("username: 'ann'")
+    expect(result.printedUser).toContain("password: '<hidden>'")
+    expect(result.printedUser).not.toContain('pbkdf2')
   })
 
   it('still verifies 1,000,000-iteration Django hashes (pure-JS fallback)', () => {

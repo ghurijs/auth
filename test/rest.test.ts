@@ -1,4 +1,5 @@
-import { csrfExempt, json, path } from '@ghuri/core'
+import { csrfExempt, json, memoryCache, path } from '@ghuri/core'
+import { AnonRateThrottle, ScopedRateThrottle } from '@ghuri/rest'
 import type { Context } from 'hono'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AccessToken, BlacklistedToken, OutstandingToken, RefreshToken, Token, User } from '../src/index'
@@ -6,6 +7,7 @@ import {
   type BaseAuthentication,
   BasicAuthentication,
   JWTAuthentication,
+  ObtainAuthTokenView,
   obtainAuthToken,
   SessionAuthentication,
   TokenAuthentication,
@@ -294,5 +296,116 @@ describe('OpenAPI security schemes', () => {
       { basicAuth: [] },
       {},
     ])
+  })
+})
+
+describe('token endpoints are throttled', () => {
+  /** Stands in for an `@ghuri/rest` throttle: 2 requests per address. */
+  const hits = new Map<string, number>()
+  const seen: Array<{ view: string; scope?: string; authenticated: boolean }> = []
+  class TwoPerAddress {
+    allowRequest(request: any, view: any): boolean {
+      seen.push({
+        view: view.constructor.name,
+        scope: view.throttleScope,
+        authenticated: request.user.isAuthenticated,
+      })
+      const key = request.header('x-client') ?? ''
+      const n = (hits.get(key) ?? 0) + 1
+      hits.set(key, n)
+      return n <= 2
+    }
+    wait(): number {
+      return 41.2
+    }
+  }
+  let s: Awaited<ReturnType<typeof setupAuthApp>>
+  const post = (url: string, client: string, data: object = { username: 'ann', password: 'no' }) =>
+    s.client.post(url, { json: data, headers: { ...JSON_ACCEPT, 'x-client': client } })
+
+  beforeAll(async () => {
+    s = await setupAuthApp({
+      urls: [
+        path('token/', obtainAuthToken),
+        path('jwt/', TokenObtainPairView.asView()),
+        path('refresh/', TokenRefreshView.asView()),
+        path('verify/', TokenVerifyView.asView()),
+        path('open/', ObtainAuthTokenView.asView({ throttleClasses: [] })),
+        path('scoped/', ObtainAuthTokenView.asView({ throttleScope: 'login' })),
+      ],
+      settings: { REST_FRAMEWORK: { DEFAULT_THROTTLE_CLASSES: [TwoPerAddress] } } as any,
+    })
+    await User.objects.createUser('ann', 'ann@example.com', 'pw-ann')
+  })
+  afterAll(async () => {
+    await s?.db.teardown()
+  })
+  beforeEach(() => {
+    hits.clear()
+    seen.length = 0
+  })
+
+  it.each([
+    ['token/', 400],
+    ['jwt/', 401],
+    ['refresh/', 400],
+    ['verify/', 400],
+  ])('%s uses DEFAULT_THROTTLE_CLASSES', async (url, status) => {
+    expect((await post(`/${url}`, 'a')).status).toBe(status)
+    expect((await post(`/${url}`, 'a')).status).toBe(status)
+    const refused = await post(`/${url}`, 'a', { username: 'ann', password: 'pw-ann' })
+    expect(refused.status).toBe(429)
+    expect(refused.headers.get('retry-after')).toBe('42')
+    expect(await refused.json()).toEqual({
+      detail: 'Request was throttled. Expected available in 42 seconds.',
+      code: 'throttled',
+    })
+    expect((await post(`/${url}`, 'b')).status).toBe(status)
+    expect(seen.every((x) => !x.authenticated)).toBe(true)
+  })
+
+  it('a view can set its own throttleClasses and throttleScope', async () => {
+    for (let i = 0; i < 4; i++) expect((await post('/open/', 'a')).status).toBe(400)
+    expect(seen).toEqual([])
+    await post('/scoped/', 'a')
+    expect(seen).toEqual([{ view: 'ObtainAuthTokenView', scope: 'login', authenticated: false }])
+  })
+})
+
+describe("token endpoints with @ghuri/rest's throttles", () => {
+  it('limits password guesses by address, and by scope', async () => {
+    const s = await setupAuthApp({
+      urls: [
+        path('token/', obtainAuthToken),
+        path(
+          'jwt/',
+          TokenObtainPairView.asView({ throttleClasses: [ScopedRateThrottle], throttleScope: 'login' }),
+        ),
+      ],
+      settings: {
+        CACHES: { default: memoryCache() },
+        REST_FRAMEWORK: {
+          DEFAULT_THROTTLE_CLASSES: [AnonRateThrottle],
+          NUM_PROXIES: 1,
+          DEFAULT_THROTTLE_RATES: { anon: '3/min', login: '1/min' },
+        },
+      } as any,
+    })
+    try {
+      const guess = async (url: string, address: string) =>
+        (
+          await s.client.post(url, {
+            json: { username: 'ann', password: 'no' },
+            headers: { ...JSON_ACCEPT, 'X-Forwarded-For': address },
+          })
+        ).status
+      const statuses: number[] = []
+      for (let i = 0; i < 5; i++) statuses.push(await guess('/token/', '203.0.113.1'))
+      expect(statuses).toEqual([400, 400, 400, 429, 429])
+      expect(await guess('/token/', '203.0.113.2')).toBe(400)
+      expect([await guess('/jwt/', '203.0.113.1'), await guess('/jwt/', '203.0.113.1')]).toEqual([401, 429])
+    } finally {
+      await s.db.teardown()
+    }
   })
 })

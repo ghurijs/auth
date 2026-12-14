@@ -314,6 +314,33 @@ export class AbstractBaseUser extends Model({
     return false
   }
 
+  /** Field values without the password hash, so `JSON.stringify(user)` and `c.json(user)` never contain it. */
+  override toJSON(): Record<string, unknown> {
+    const { password: _password, ...fields } = super.toJSON()
+    return fields
+  }
+
+  /**
+   * `console.log(user)` and errors that hold a user hide the password hash (Node's and workerd's `util.inspect`
+   * read this symbol). `user.password` itself is unchanged.
+   */
+  [Symbol.for('nodejs.util.inspect.custom')](
+    _depth: number,
+    options: object,
+    inspect?: (value: unknown, options: object) => string,
+  ): unknown {
+    if (!inspect) return this.toString()
+    const descriptors = Object.getOwnPropertyDescriptors(this) as Record<PropertyKey, PropertyDescriptor>
+    delete descriptors._password
+    if ('password' in descriptors) {
+      descriptors.password = { value: '<hidden>', enumerable: true, configurable: true }
+    }
+    const shown = Object.create(Object.getPrototypeOf(this), descriptors)
+    // An own value, so inspecting the copy does not come back here.
+    Object.defineProperty(shown, Symbol.for('nodejs.util.inspect.custom'), { value: undefined })
+    return inspect(shown, options)
+  }
+
   /** The value of `USERNAME_FIELD`. */
   getUsername(): string {
     return (this as any)[(this.constructor as unknown as UserModelStatics).USERNAME_FIELD]

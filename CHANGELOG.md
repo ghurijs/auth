@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Security:** `obtainAuthToken` and the JWT views (`TokenObtainPairView`, `TokenRefreshView`, `TokenVerifyView`,
+  `TokenBlacklistView`) follow `REST_FRAMEWORK.DEFAULT_THROTTLE_CLASSES`; they were never throttled, so passwords could be
+  guessed without a limit. Set `throttleClasses` / `throttleScope` on a view (or in `asView({ … })`) for its own rate, `[]`
+  for none. A refused request gets 429 with `Retry-After` (`Throttled`, exported from `@ghuri/auth/rest`). DRF's
+  `ObtainAuthToken` is not throttled by default; this is a deliberate difference.
+- **Security:** a user's password hash no longer appears in `console.log(user)` or in errors that hold a user
+  (`password: '<hidden>'`), nor in `user.toJSON()` / `JSON.stringify(user)`. `user.password` is unchanged.
+
 ## 0.1.0-alpha.5
 
 - Hono 5: the `hono` peer and dev dependency is now `^5.0.0`, and `engines.node` is `>=22.12` (Hono 5 needs it). Apps
